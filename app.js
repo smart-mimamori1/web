@@ -161,42 +161,9 @@
     let acknowledgedCallEventId = localStorage.getItem(CALL_ACK_EVENT_ID_KEY) || '';
     let callEventsInitialized = Boolean(latestCallEventId);
 
-    // 自動運転の温度しきい値（変更するボタンでSupabaseへ送信）
-    const TEMP_SETTINGS_KEY = 'indoorMonitorTemperatureSettings';
-    const DEFAULT_TEMP_SETTINGS = { upper: 28, lower: 26 };
-    let temperatureSettings = loadTemperatureSettings();
-
-    function loadTemperatureSettings() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(TEMP_SETTINGS_KEY) || 'null');
-        if (
-          saved &&
-          Number.isFinite(Number(saved.upper)) &&
-          Number.isFinite(Number(saved.lower)) &&
-          Number(saved.upper) >= 15 &&
-          Number(saved.upper) <= 40 &&
-          Number(saved.lower) >= 15 &&
-          Number(saved.lower) <= 40 &&
-          Number(saved.upper) > Number(saved.lower)
-        ) {
-          return { upper: Number(saved.upper), lower: Number(saved.lower) };
-        }
-      } catch (error) {
-        console.warn('温度設定を読み込めませんでした:', error);
-      }
-      return { ...DEFAULT_TEMP_SETTINGS };
-    }
-
-    function saveTemperatureSettings() {
-      try {
-        localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings));
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '未送信の変更があります。実機へ反映するには「変更する」を押してください。';
-      } catch (error) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '保存できませんでした。ブラウザの保存設定を確認してください。';
-      }
-    }
+    // WBGT自動運転のしきい値（Raspberry Pi側と同じ固定値）
+    const WBGT_ON_THRESHOLD = 25.0;
+    const WBGT_OFF_THRESHOLD = 21.0;
 
     const DEVICE_SETTINGS_TABLE = cfg.deviceSettingsTable || 'device_settings';
 
@@ -207,10 +174,6 @@
         throw new Error('config.js のSupabase URL／公開キーを確認してください。');
       }
       const payload = { id: 1, updated_at: new Date().toISOString() };
-      if (parts.includes('temp')) {
-        payload.upper_temp = temperatureSettings.upper;
-        payload.lower_temp = temperatureSettings.lower;
-      }
       if (parts.includes('fan')) {
         payload.mode = dashboardSettings.fanMode === 'MANUAL' ? 'manual' : 'auto';
         payload.manual_state = dashboardSettings.fanOn ? 'on' : 'off';
@@ -248,15 +211,13 @@
     }
 
     // ===== Supabaseの現在の設定を読み取り、画面に反映する =====
-    // 温度の＋／－を押したまま未送信のあいだは、温度だけ上書きしない。
-    let temperatureDirty = false;
     let fanSending = false;
     let deviceSyncing = false;
 
     async function fetchDeviceSettings() {
       const base = String(cfg.supabaseUrl).replace(/\/+$/, '');
       const url = `${base}/rest/v1/${encodeURIComponent(DEVICE_SETTINGS_TABLE)}` +
-        '?id=eq.1&select=upper_temp,lower_temp,mode,manual_state,updated_at';
+        '?id=eq.1&select=mode,manual_state,updated_at';
       const response = await fetch(url, { headers: await authHeaders(), cache: 'no-store' });
       if (!response.ok) {
         const detail = await response.text().catch(() => '');
@@ -272,20 +233,6 @@
       try {
         const row = await fetchDeviceSettings();
         if (!row) return;
-        const upper = Number(row.upper_temp);
-        const lower = Number(row.lower_temp);
-        const validTemp = Number.isFinite(upper) && Number.isFinite(lower) &&
-          lower >= 15 && upper <= 40 && upper > lower;
-        if (validTemp && !temperatureDirty) {
-          temperatureSettings = { upper, lower };
-          try { localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings)); } catch (_) {}
-          renderTemperatureSettings();
-          if (showStatus && $('temperatureSettingsStatus')) {
-            const t = row.updated_at ? new Date(row.updated_at) : null;
-            const when = t && !isNaN(t) ? t.toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-            $('temperatureSettingsStatus').textContent = `現在の実機設定を読み込みました${when ? `（最終更新 ${when}）` : ''}。`;
-          }
-        }
         if (!fanSending && row.mode) {
           const mode = String(row.mode).toLowerCase() === 'manual' ? 'MANUAL' : 'AUTO';
           const on = String(row.manual_state).toLowerCase() === 'on';
@@ -298,100 +245,13 @@
         }
       } catch (error) {
         console.warn('機器設定の読み込みエラー:', error);
-        if (showStatus && $('temperatureSettingsStatus')) {
-          $('temperatureSettingsStatus').textContent = `実機の設定を読み込めませんでした：${error.message}`;
+        if (showStatus && $('fanControlStatus')) {
+          $('fanControlStatus').textContent = `実機の設定を読み込めませんでした：${error.message}`;
         }
       } finally {
         deviceSyncing = false;
       }
     }
-
-    function renderTemperatureSettings() {
-      if ($('autoUpperLimit')) $('autoUpperLimit').textContent = String(temperatureSettings.upper);
-      if ($('autoLowerLimit')) $('autoLowerLimit').textContent = String(temperatureSettings.lower);
-      document.querySelectorAll('[data-temp-target]').forEach(button => {
-        const target = button.dataset.tempTarget;
-        const delta = Number(button.dataset.tempDelta);
-        const next = temperatureSettings[target] + delta;
-        button.disabled = next < 15 || next > 40 ||
-          (target === 'upper' && next <= temperatureSettings.lower) ||
-          (target === 'lower' && next >= temperatureSettings.upper);
-      });
-    }
-
-    function changeTemperatureSetting(target, delta) {
-      const next = temperatureSettings[target] + delta;
-      if (!Number.isFinite(next) || next < 15 || next > 40) return;
-
-      if (target === 'upper' && next <= temperatureSettings.lower) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '上限温度は下限温度より高く設定してください。';
-        return;
-      }
-      if (target === 'lower' && next >= temperatureSettings.upper) {
-        const status = $('temperatureSettingsStatus');
-        if (status) status.textContent = '下限温度は上限温度より低く設定してください。';
-        return;
-      }
-
-      temperatureSettings[target] = next;
-      temperatureDirty = true;
-      renderTemperatureSettings();
-      saveTemperatureSettings();
-    }
-
-    function setupTemperatureSettings() {
-      renderTemperatureSettings();
-      document.querySelectorAll('[data-temp-target]').forEach(button => {
-        button.addEventListener('click', () => {
-          changeTemperatureSetting(
-            button.dataset.tempTarget,
-            Number(button.dataset.tempDelta)
-          );
-        });
-      });
-
-      const applyButton = $('applyTemperatureSettings');
-      if (applyButton) {
-        applyButton.addEventListener('click', async () => {
-          if (temperatureSettings.upper <= temperatureSettings.lower) {
-            const status = $('temperatureSettingsStatus');
-            if (status) status.textContent = '上限温度は下限温度より高く設定してください。';
-            return;
-          }
-          applyButton.disabled = true;
-          try {
-            const ok = await sendCurrentDeviceSettings(
-              ['temp'],
-              'temperatureSettingsStatus',
-              'Supabaseに保存しました。Raspberry Piが設定を取得すると反映されます。'
-            );
-            if (ok) {
-              temperatureDirty = false;
-              try { localStorage.setItem(TEMP_SETTINGS_KEY, JSON.stringify(temperatureSettings)); } catch (_) {}
-            }
-          } finally {
-            applyButton.disabled = false;
-          }
-        });
-      }
-
-      const resetButton = $('resetTemperatureSettings');
-      if (resetButton) {
-        resetButton.addEventListener('click', () => {
-          temperatureSettings = { ...DEFAULT_TEMP_SETTINGS };
-          temperatureDirty = true;
-          renderTemperatureSettings();
-          saveTemperatureSettings();
-        });
-      }
-
-      const status = $('temperatureSettingsStatus');
-      if (status) status.textContent = '実機の設定を読み込んでいます…';
-      syncDeviceSettings({ showStatus: true });
-    }
-
-
 
     // 追加ダッシュボード機能は現段階ではWebブラウザ内で動作します。
     const DASHBOARD_KEY = 'indoorMonitorDashboardSettings';
@@ -399,6 +259,11 @@
     let selectedRangeDays = 1;
     let previousSensorState = {};
     let wakeEvents = [];
+    const WAKE_SETTINGS_KEY = 'indoorMonitorWakeSettings';
+    let wakeSettings = loadWakeSettings();
+    let wakeLateNotifiedDate = localStorage.getItem('indoorMonitorWakeLateNotifiedDate') || '';
+    let wakeRecords = [];
+    let wakeBaselinePromise = null;
     // field3（ガス・煙）は 0＝検知なし／1＝検知 の2値
     const GAS_THRESHOLD = 1;
     const isGasDetected = v => v !== null && v !== undefined && v !== '' && Number(v) >= GAS_THRESHOLD;
@@ -409,7 +274,7 @@
       const defaults = {
         fanMode: 'AUTO', fanOn: false,
         notifyDoor: true, notifyGas: true, notifyCall: true,
-        gasThreshold: GAS_THRESHOLD
+        notifyWakeLate: false, gasThreshold: GAS_THRESHOLD
       };
       try {
         const saved = JSON.parse(localStorage.getItem(DASHBOARD_KEY) || 'null');
@@ -423,6 +288,77 @@
         localStorage.setItem(DASHBOARD_KEY, JSON.stringify(dashboardSettings));
       } catch (error) {
         console.warn('ダッシュボード設定を保存できません:', error);
+      }
+    }
+
+    function loadWakeSettings() {
+      try {
+        const value = JSON.parse(localStorage.getItem(WAKE_SETTINGS_KEY) || '{}');
+        return { lateMinutes: Math.max(1, Math.min(720, Number(value.lateMinutes) || 60)) };
+      } catch (_) { return { lateMinutes: 60 }; }
+    }
+    function saveWakeSettings() {
+      try { localStorage.setItem(WAKE_SETTINGS_KEY, JSON.stringify(wakeSettings)); }
+      catch (error) { console.warn('起床通知設定を保存できません:', error); }
+    }
+
+    // ベッドセンサーが3時間以上連続してONになった区間を睡眠とみなし、
+    // その後OFFになった時刻を起床時刻として記録する。
+    function buildWakeRecords(list) {
+      const ordered = [...list].filter(f => f.created_at && f.field5 !== null && f.field5 !== '')
+        .sort((a,b) => new Date(a.created_at) - new Date(b.created_at));
+      const records = [];
+      let occupiedSince = null, sleeping = false, lastTime = null;
+      for (const feed of ordered) {
+        const t = new Date(feed.created_at).getTime();
+        if (!Number.isFinite(t)) continue;
+        const occupied = Number(feed.field5) >= 1;
+        if (lastTime !== null && t - lastTime > 3 * 60 * 1000) {
+          occupiedSince = occupied ? t : null;
+          sleeping = false;
+        }
+        if (occupied) {
+          if (occupiedSince === null) occupiedSince = t;
+          if (t - occupiedSince >= 3 * 60 * 60 * 1000) sleeping = true;
+        } else {
+          if (sleeping) {
+            const d = new Date(t);
+            records.push({ time: t, date: `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}` });
+          }
+          occupiedSince = null;
+          sleeping = false;
+        }
+        lastTime = t;
+      }
+      return records;
+    }
+    function averageWakeMinutes(records) {
+      const today = localDateKey(new Date());
+      const cutoff = Date.now() - 7 * 86400000;
+      const recent = records.filter(r => r.date !== today && r.time >= cutoff);
+      if (!recent.length) return null;
+      return recent.reduce((sum,r) => { const d = new Date(r.time); return sum + d.getHours()*60 + d.getMinutes(); }, 0) / recent.length;
+    }
+    function localDateKey(d) {
+      return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    }
+    function checkWakeLateNotification() {
+      if (!dashboardSettings.notifyWakeLate || !wakeRecords.length) return;
+      const avg = averageWakeMinutes(wakeRecords);
+      if (avg === null) return;
+      const today = localDateKey(new Date());
+      if (wakeLateNotifiedDate === today) return;
+      const now = new Date();
+      const nowMinutes = now.getHours()*60 + now.getMinutes();
+      const expected = avg + wakeSettings.lateMinutes;
+      const todayWake = wakeRecords.some(r => r.date === today);
+      if (!todayWake && nowMinutes >= expected && Number(latestFeed?.field5) >= 1) {
+        const hh = String(Math.floor(avg/60)%24).padStart(2,'0');
+        const mm = String(Math.round(avg)%60).padStart(2,'0');
+        showBrowserNotification('起床が遅れています', `普段の起床時刻（${hh}:${mm}）から${wakeSettings.lateMinutes}分以上経過しています。`);
+        logEvent('通知', '起床遅れの通知を送信しました');
+        wakeLateNotifiedDate = today;
+        localStorage.setItem('indoorMonitorWakeLateNotifiedDate', today);
       }
     }
 
@@ -498,7 +434,7 @@
       const status = $('fanControlStatus');
       if (status) {
         status.textContent = dashboardSettings.fanMode === 'AUTO'
-          ? '自動モードです。温度設定は「変更する」で送信し、モード変更はSupabaseへ送信します。'
+          ? '自動モードです。推定WBGT 25℃以上でON、21℃以下でOFFになります。'
           : '手動モードです。ON／OFF／風量UP／DOWNをSupabase経由でRaspberry Piへ送信します。';
       }
     }
@@ -577,7 +513,7 @@
       if ($('fanSpeedDownBtn')) $('fanSpeedDownBtn').addEventListener('click', () => sendFanSpeedCommand('DOWN'));
 
       // 通知スイッチの保存
-      ['notifyDoor', 'notifyGas', 'notifyCall'].forEach(id => {
+      ['notifyDoor', 'notifyGas', 'notifyCall', 'notifyWakeLate'].forEach(id => {
         const input = $(id);
         if (!input) return;
         input.checked = Boolean(dashboardSettings[id]);
@@ -600,6 +536,17 @@
           }
         });
       });
+
+      const wakeLateInput = $('wakeLateMinutes');
+      if (wakeLateInput) {
+        wakeLateInput.value = String(wakeSettings.lateMinutes);
+        wakeLateInput.addEventListener('change', () => {
+          wakeSettings.lateMinutes = Math.max(1, Math.min(720, Number(wakeLateInput.value) || 60));
+          wakeLateInput.value = String(wakeSettings.lateMinutes);
+          saveWakeSettings();
+          syncPushPreferences().catch(error => console.warn('起床通知設定の同期エラー:', error));
+        });
+      }
 
       if ($('testNotificationBtn')) $('testNotificationBtn').addEventListener('click', async () => {
         const status = $('notificationStatus');
@@ -797,7 +744,7 @@
       }
       const response = await fetch(cfg.pushFunctionUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': cfg.supabaseAnonKey, 'Authorization': `Bearer ${cfg.supabaseAnonKey}` },
-        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall }, gasThreshold: GAS_THRESHOLD })
+        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall, wakeLate: !!dashboardSettings.notifyWakeLate }, gasThreshold: GAS_THRESHOLD, wakeLateMinutes: wakeSettings.lateMinutes })
       });
       if (!response.ok) throw new Error('通知登録に失敗しました (HTTP ' + response.status + ')');
       return true;
@@ -810,7 +757,7 @@
       if (!subscription) return;
       const response = await fetch(cfg.pushFunctionUrl, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': cfg.supabaseAnonKey, 'Authorization': `Bearer ${cfg.supabaseAnonKey}` },
-        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall }, gasThreshold: GAS_THRESHOLD })
+        body: JSON.stringify({ action: 'subscribe', subscription: subscription.toJSON(), preferences: { door: !!dashboardSettings.notifyDoor, gas: !!dashboardSettings.notifyGas, call: !!dashboardSettings.notifyCall, wakeLate: !!dashboardSettings.notifyWakeLate }, gasThreshold: GAS_THRESHOLD, wakeLateMinutes: wakeSettings.lateMinutes })
       });
       if (!response.ok) throw new Error('通知設定の同期に失敗しました');
     }
@@ -995,6 +942,27 @@
       if (!f) return;
       if ($('temperature')) $('temperature').textContent = fmtNum(f.field1);
       if ($('humidity')) $('humidity').textContent = fmtNum(f.field2);
+      const t = Number(f.field1);
+      const rh = Number(f.field2);
+      const wbgtValid = f.field1 !== null && f.field1 !== undefined && f.field1 !== '' &&
+        f.field2 !== null && f.field2 !== undefined && f.field2 !== '' &&
+        Number.isFinite(t) && Number.isFinite(rh) && rh >= 0 && rh <= 100;
+      if ($('currentWBGT')) {
+        if (wbgtValid) {
+          const wbgt = 0.735 * t + 0.0374 * rh + 0.00292 * t * rh - 4.064;
+          $('currentWBGT').textContent = wbgt.toFixed(1);
+          if ($('wbgtStatus')) {
+            $('wbgtStatus').textContent = wbgt >= WBGT_ON_THRESHOLD
+              ? '熱中症リスクが高まっています。自動運転ではサーキュレーターONの対象です。'
+              : wbgt <= WBGT_OFF_THRESHOLD
+                ? '暑さ指数が低下しています。自動運転ではサーキュレーターOFFの対象です。'
+                : '中間の暑さ指数です。自動運転では現在のON／OFF状態を維持します。';
+          }
+        } else {
+          $('currentWBGT').textContent = '--.-';
+          if ($('wbgtStatus')) $('wbgtStatus').textContent = '温度・湿度データが不足しているためWBGTを計算できません。';
+        }
+      }
       if ($('gas')) {
         const noData = f.field3 === null || f.field3 === undefined || f.field3 === '' || !Number.isFinite(Number(f.field3));
         $('gas').textContent = noData ? '--' : (isGasDetected(f.field3) ? '検知あり' : '検知なし');
@@ -1160,6 +1128,8 @@
         chartFeeds = list;
         chartFeedsDays = days;
         chartFeedsLoadedAt = Date.now();
+        wakeRecords = buildWakeRecords(chartFeeds);
+        checkWakeLateNotification();
       }).finally(() => { if (chartLoading && chartLoading.promise === promise) chartLoading = null; });
       chartLoading = { days, promise };
       return promise;
@@ -1180,6 +1150,16 @@
         out.push({ ...mid, [field]: avg });
       }
       return out;
+    }
+
+    async function loadWakeBaseline() {
+      if (wakeBaselinePromise) return wakeBaselinePromise;
+      wakeBaselinePromise = fetchRange(30).then(list => {
+        wakeRecords = buildWakeRecords(list);
+        checkWakeLateNotification();
+      }).catch(error => console.warn('起床時刻の基準データ取得エラー:', error))
+        .finally(() => { wakeBaselinePromise = null; });
+      return wakeBaselinePromise;
     }
 
     async function refresh() {
@@ -1213,6 +1193,13 @@
         }
         feeds = Array.isArray(history.feeds) ? history.feeds : [];
         processCallEvents(feeds);
+        const chartWakeRecords = buildWakeRecords(chartFeeds);
+        if (chartWakeRecords.length) {
+          const byTime = new Map(wakeRecords.map(r => [r.time, r]));
+          chartWakeRecords.forEach(r => byTime.set(r.time, r));
+          wakeRecords = [...byTime.values()].sort((a,b) => a.time-b.time);
+        }
+        checkWakeLateNotification();
 
         if (!latestFeed && feeds.length) {
           latestFeed = feeds[feeds.length - 1];
@@ -1280,6 +1267,73 @@
       return slots;
     }
 
+    function drawWakeChart(ctx, w, h, rangeStart, now) {
+      const records = buildWakeRecords(chartFeeds.length ? chartFeeds : feeds)
+        .filter(r => r.time >= rangeStart && r.time <= now);
+      const daily = selectedRangeDays > 1;
+      const color = '#149687';
+      if ($('legendSwatch')) $('legendSwatch').style.background = color;
+      if ($('legendText')) $('legendText').textContent = '起床した時刻（3時間以上在床後の離床時刻）';
+      if ($('chartTitle')) $('chartTitle').textContent = '起床時刻の推移';
+      if ($('chartRange')) $('chartRange').textContent = records.length ? `${records.length}回の起床記録` : '起床記録なし';
+      if ($('chartEmpty')) {
+        $('chartEmpty').textContent = '3時間以上在床した後に離床すると、起床時刻が記録されます。';
+        $('chartEmpty').style.display = records.length ? 'none' : 'grid';
+      }
+      if (!records.length) return;
+      const pad = { l: 54, r: 16, t: 20, b: 38 };
+      const cw = w - pad.l - pad.r, ch = h - pad.t - pad.b;
+      const yMin = 0, yMax = 24*60;
+      const yOf = m => pad.t + ch * (yMax-m)/(yMax-yMin);
+      ctx.font = '12px "Noto Sans JP", system-ui, sans-serif';
+      ctx.strokeStyle = '#eceef1'; ctx.fillStyle = '#6b6f76'; ctx.lineWidth = 1;
+      for (let hr=0; hr<=24; hr+=2) {
+        const y=yOf(hr*60);
+        ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(w-pad.r,y); ctx.stroke();
+        ctx.textAlign='right'; ctx.textBaseline='middle';
+        ctx.fillText(`${String(hr).padStart(2,'0')}:00`,pad.l-7,y);
+      }
+      const average = averageWakeMinutes(wakeRecords);
+      if (average !== null) {
+        const ay = yOf(average);
+        ctx.save();
+        ctx.strokeStyle = '#d6336c'; ctx.setLineDash([6, 5]); ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(pad.l, ay); ctx.lineTo(w-pad.r, ay); ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#d6336c'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+        ctx.fillText(`過去7日平均 ${String(Math.floor(average/60)).padStart(2,'0')}:${String(Math.round(average)%60).padStart(2,'0')}`, pad.l+5, ay-4);
+      }
+      if (daily) {
+        const days=selectedRangeDays, first=new Date(startOfDay(now)); first.setDate(first.getDate()-(days-1));
+        const step=cw/days;
+        for(let i=0;i<days;i++){
+          const d=new Date(first); d.setDate(d.getDate()+i);
+          const x=pad.l+step*(i+.5);
+          ctx.strokeStyle='#f1f3f5';ctx.beginPath();ctx.moveTo(x,pad.t);ctx.lineTo(x,pad.t+ch);ctx.stroke();
+          ctx.fillStyle='#6b6f76';ctx.textAlign='center';ctx.textBaseline='top';
+          ctx.fillText(`${d.getMonth()+1}/${d.getDate()}`,x,pad.t+ch+9);
+        }
+        records.forEach(r=>{
+          const d=new Date(r.time), dayDiff=Math.floor((startOfDay(d)-first)/86400000);
+          if(dayDiff<0||dayDiff>=days)return;
+          const x=pad.l+step*(dayDiff+.5), minutes=d.getHours()*60+d.getMinutes();
+          ctx.beginPath();ctx.arc(x,yOf(minutes),5.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+          ctx.fillStyle='#222';ctx.textAlign='center';ctx.textBaseline='bottom';
+          ctx.fillText(`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`,x,yOf(minutes)-8);
+        });
+      } else {
+        const xOf=t=>pad.l+cw*(t-rangeStart)/(now-rangeStart);
+        records.forEach(r=>{
+          const d=new Date(r.time), minutes=d.getHours()*60+d.getMinutes(),x=xOf(r.time),y=yOf(minutes);
+          ctx.beginPath();ctx.arc(x,y,5.5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+          ctx.fillStyle='#222';ctx.textAlign='center';ctx.textBaseline='bottom';
+          ctx.fillText(`${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`,x,y-8);
+        });
+        ctx.fillStyle='#6b6f76';ctx.textAlign='center';ctx.textBaseline='top';
+        for(let hr=0;hr<24;hr+=3){const t=new Date(rangeStart);t.setHours(hr,0,0,0);if(t.getTime()<rangeStart)t.setDate(t.getDate()+1);if(t.getTime()>now)continue;const x=xOf(t.getTime());ctx.fillText(`${hr}時`,x,pad.t+ch+9);}
+      }
+    }
+
     function drawChart() {
       const canvas = $('historyChart');
       if (!canvas) return;
@@ -1312,6 +1366,11 @@
         f.created_at && new Date(f.created_at).getTime() >= rangeStart
       );
       const totalCount = filtered.length;
+
+      if (String(selectedField) === '4') {
+        drawWakeChart(ctx, w, h, rangeStart, now);
+        return;
+      }
 
       // 描画する点 {t: 時刻(ms), v: 値}。v=null は欠測（線を切る）
       // 温度・湿度は1日の平均、ガスは「その日に1回でも検知したか」（最大値）
@@ -1374,11 +1433,6 @@
       min -= margin;
       max += margin;
       if (isGas) { min = -0.15; max = 1.15; }
-      // 温度グラフでは自動運転の上限温度が範囲に入るように調整
-      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
-        if (temperatureSettings.upper > max) max = temperatureSettings.upper + margin;
-        if (temperatureSettings.upper < min) min = temperatureSettings.upper - margin;
-      }
       const yOf = v => pad.t + ch * (max - v) / (max - min);
 
       ctx.font = FONT;
@@ -1456,23 +1510,6 @@
         }
       }
 
-      // ---- 上限温度の点線 ----
-      if (isTemp && Number.isFinite(temperatureSettings.upper)) {
-        const yu = yOf(temperatureSettings.upper);
-        ctx.save();
-        ctx.setLineDash([6, 5]);
-        ctx.strokeStyle = 'rgba(245,159,0,.7)';
-        ctx.beginPath();
-        ctx.moveTo(pad.l, yu);
-        ctx.lineTo(w - pad.r, yu);
-        ctx.stroke();
-        ctx.restore();
-        ctx.fillStyle = '#c77700';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'bottom';
-        ctx.fillText(`上限 ${temperatureSettings.upper}℃`, pad.l + 6, yu - 4);
-      }
-
       // ---- 折れ線（欠測で切る。ガスは階段状） ----
       const pos = points.map((p, i) => ({ x: daily ? xOf(i) : xOf(p.t), y: p.v === null ? null : yOf(p.v) }));
       ctx.strokeStyle = lineColor;
@@ -1535,16 +1572,16 @@
       .then(() => syncServiceWorkerPreferences())
       .catch(error => console.warn('Service Worker登録エラー:', error));
 
-    setupTemperatureSettings();
     setupDashboardFeatures();
 
     refresh();
+    loadWakeBaseline();
     refreshLatestAudio();
 
     const refreshInterval = Math.max(30000, Number(cfg.refreshMs) || 30000);
     setInterval(refresh, refreshInterval);
 
-    // 他の端末で変えた温度・運転モードを取り込む
+    // 他の端末で変えた運転モードを取り込む
     setInterval(() => { if (!document.hidden) syncDeviceSettings(); }, 15000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) syncDeviceSettings();
